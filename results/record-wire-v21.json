@@ -1,0 +1,110 @@
+[
+  {
+    "board": "stm32",
+    "scale": 3,
+    "baud": 230400,
+    "windows": 12,
+    "strongest": "Zephyr, fixed alarm",
+    "stats": {
+      "native": {
+        "joint": 12,
+        "both_us": 125105.5,
+        "report_wait_mean_us": 17.5,
+        "report_wait_p50_us": 17.5
+      },
+      "previous": {
+        "joint": 12,
+        "both_us": 125832.0,
+        "report_wait_mean_us": 22,
+        "report_wait_p50_us": 22.0
+      },
+      "current": {
+        "joint": 12,
+        "both_us": 125830.0,
+        "report_wait_mean_us": 22,
+        "report_wait_p50_us": 22.0
+      }
+    }
+  },
+  {
+    "board": "stm32",
+    "scale": 6,
+    "baud": 230400,
+    "windows": 12,
+    "strongest": "Zephyr, fixed report",
+    "stats": {
+      "native": {
+        "joint": 12,
+        "both_us": 444097.5,
+        "report_wait_mean_us": 210003.75,
+        "report_wait_p50_us": 199864.0
+      },
+      "previous": {
+        "joint": 12,
+        "both_us": 602798.5,
+        "report_wait_mean_us": 409536.5,
+        "report_wait_p50_us": 413834.5
+      },
+      "current": {
+        "joint": 12,
+        "both_us": 415729.5,
+        "report_wait_mean_us": 35824,
+        "report_wait_p50_us": 21718.5
+      }
+    }
+  },
+  {
+    "board": "esp32",
+    "scale": 3,
+    "baud": 115200,
+    "windows": 12,
+    "strongest": "Zephyr, fixed alarm",
+    "stats": {
+      "native": {
+        "joint": 12,
+        "both_us": 284195.5,
+        "report_wait_mean_us": 216.5,
+        "report_wait_p50_us": 218.5
+      },
+      "previous": {
+        "joint": 12,
+        "both_us": 285267.5,
+        "report_wait_mean_us": 239,
+        "report_wait_p50_us": 238.0
+      },
+      "current": {
+        "joint": 12,
+        "both_us": 285415.5,
+        "report_wait_mean_us": 251,
+        "report_wait_p50_us": 250.0
+      }
+    }
+  },
+  {
+    "board": "esp32",
+    "scale": 6,
+    "baud": 115200,
+    "windows": 12,
+    "strongest": "Zephyr, fixed alarm",
+    "stats": {
+      "native": {
+        "joint": 12,
+        "both_us": 1214603.0,
+        "report_wait_mean_us": 495136.25,
+        "report_wait_p50_us": 407331.5
+      },
+      "previous": {
+        "joint": 12,
+        "both_us": 1199137.5,
+        "report_wait_mean_us": 613261.5,
+        "report_wait_p50_us": 551658.0
+      },
+      "current": {
+        "joint": 12,
+        "both_us": 823938.0,
+        "report_wait_mean_us": 32278.25,
+        "report_wait_p50_us": 35097.5
+      }
+    }
+  }
+]

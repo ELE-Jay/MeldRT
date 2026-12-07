@@ -1,0 +1,159 @@
+--- a/kernel/CMakeLists.txt
++++ b/kernel/CMakeLists.txt
+@@ -13,6 +13,11 @@
+ zephyr_syscall_header_ifdef(
+   CONFIG_MELDRT_RUNTIME_STAGE
+   ${ZEPHYR_BASE}/include/zephyr/meldrt.h
++)
++
++zephyr_syscall_header_ifdef(
++  CONFIG_MELDRT_JOINT_SCHED
++  ${ZEPHYR_BASE}/include/zephyr/meldrt_joint.h
+ )
+ 
+ if(NOT CONFIG_ERRNO_IN_TLS AND NOT CONFIG_LIBC_ERRNO)
+@@ -158,6 +163,21 @@
+   target_sources(kernel PRIVATE ${meldrt_obj})
+ endif()
+ 
++if(CONFIG_MELDRT_JOINT_SCHED)
++  set(joint_src ${CMAKE_CURRENT_SOURCE_DIR}/joint_sched.rs)
++  set(joint_obj ${CMAKE_CURRENT_BINARY_DIR}/meldrt_joint.o)
++  add_custom_command(
++    OUTPUT ${joint_obj}
++    COMMAND ${MELDRT_RUSTC} --target ${meldrt_target} --edition=2021
++            --crate-type=lib --emit=obj -C panic=abort -C opt-level=2
++            -o ${joint_obj} ${joint_src}
++    DEPENDS ${joint_src} ${MELDRT_RUSTC}
++    VERBATIM
++  )
++  set_source_files_properties(${joint_obj} PROPERTIES EXTERNAL_OBJECT TRUE)
++  target_sources(kernel PRIVATE ${joint_obj})
++endif()
++
+ # Kernel files has the macro __ZEPHYR_SUPERVISOR__ set so that it
+ # optimizes the code when userspace is enabled.
+ 
+--- a/kernel/Kconfig
++++ b/kernel/Kconfig
+@@ -124,6 +124,15 @@
+ 	  Allow a single admitted inference pair per device to publish one
+ 	  stage transition per job. Preserve communication and interrupt priority.
+ 
++config MELDRT_JOINT_SCHED
++	bool "Schedule admitted inference jobs against CPU and serial deadlines"
++	depends on MELDRT_RUNTIME_STAGE
++	help
++	  Reevaluate the registered pair when a worker becomes ready, model
++	  progress is published, or the privileged serial service updates
++	  its outstanding work. Both inference priorities remain below the
++	  communication service.
++
+ config SCHED_DEADLINE
+ 	bool "Earliest-deadline-first scheduling"
+ 	help
+--- a/kernel/sched.c
++++ b/kernel/sched.c
+@@ -6,6 +6,9 @@
+ #include <zephyr/kernel.h>
+ #ifdef CONFIG_MELDRT_RUNTIME_STAGE
+ #include <zephyr/meldrt.h>
++#endif
++#ifdef CONFIG_MELDRT_JOINT_SCHED
++#include <zephyr/meldrt_joint.h>
+ #endif
+ #include <ksched.h>
+ #include <zephyr/spinlock.h>
+@@ -382,6 +385,12 @@
+ 	return NULL;
+ }
+ 
++#ifdef CONFIG_MELDRT_JOINT_SCHED
++static void joint_ready_locked(k_tid_t thread);
++static bool joint_active_locked(void);
++static bool joint_manages_locked(k_tid_t thread);
++#endif
++
+ static void ready_thread(struct k_thread *thread)
+ {
+ #ifdef CONFIG_KERNEL_COHERENCE
+@@ -395,6 +404,9 @@
+ 		SYS_PORT_TRACING_OBJ_FUNC(k_thread, sched_ready, thread);
+ 
+ 		queue_thread(thread);
++#ifdef CONFIG_MELDRT_JOINT_SCHED
++		joint_ready_locked(thread);
++#endif
+ 		update_cache(0);
+ 
+ 		flag_ipi(ipi_mask_create(thread));
+@@ -748,7 +760,7 @@
+ /* Priority set utility that does no rescheduling, it just changes the
+  * run queue state, returning true if a reschedule is needed later.
+  */
+-static bool thread_prio_set_locked(struct k_thread *thread, int prio)
++static bool thread_prio_set_locked(struct k_thread *thread, int prio, bool preempt_ok)
+ {
+ 	bool need_sched = 0;
+ 	int old_prio = thread->base.prio;
+@@ -782,7 +794,7 @@
+ 			}
+ 		}
+ 
+-		update_cache(1);
++		update_cache(preempt_ok);
+ 	} else {
+ 		thread->base.prio = prio;
+ 	}
+@@ -793,7 +805,7 @@
+ bool z_thread_prio_set(struct k_thread *thread, int prio)
+ {
+ 	k_spinlock_key_t key = k_spin_lock(&_sched_spinlock);
+-	bool need_sched = thread_prio_set_locked(thread, prio);
++	bool need_sched = thread_prio_set_locked(thread, prio, true);
+ 
+ 	k_spin_unlock(&_sched_spinlock, key);
+ 	SYS_PORT_TRACING_OBJ_FUNC(k_thread, sched_priority_set, thread, prio);
+@@ -1107,7 +1119,7 @@
+ /* The queue change and scheduling decision share the caller's lock. */
+ static void meldrt_apply_priority_locked(k_tid_t thread, int prio, k_spinlock_key_t key)
+ {
+-	bool need_sched = thread_prio_set_locked(thread, prio);
++	bool need_sched = thread_prio_set_locked(thread, prio, true);
+ 
+ 	SYS_PORT_TRACING_OBJ_FUNC(k_thread, sched_priority_set, thread, prio);
+ 	if (need_sched && _current->base.sched_locked == 0U) {
+@@ -1122,6 +1134,9 @@
+ {
+ 	k_spinlock_key_t key = k_spin_lock(&_sched_spinlock);
+ 	bool managed = thread == meldrt_window.owner || thread == meldrt_window.peer;
++#ifdef CONFIG_MELDRT_JOINT_SCHED
++	managed = managed || joint_manages_locked(thread);
++#endif
+ 
+ 	if (managed || (!IS_ENABLED(CONFIG_USERSPACE_THREAD_MAY_RAISE_PRIORITY) &&
+ 			(int8_t)prio < thread->base.prio)) {
+@@ -1150,6 +1165,12 @@
+ 		return -EINVAL;
+ 	}
+ 	k_spinlock_key_t key = k_spin_lock(&_sched_spinlock);
++#ifdef CONFIG_MELDRT_JOINT_SCHED
++	if (joint_active_locked()) {
++		k_spin_unlock(&_sched_spinlock, key);
++		return -EBUSY;
++	}
++#endif
+ 	if (plan->job <= meldrt_window.plan.job ||
+ 	    owner->base.prio != MELDRT_REPORT_PRIORITY || peer->base.prio != MELDRT_PEER_PRIORITY) {
+ 		k_spin_unlock(&_sched_spinlock, key);
+@@ -1206,6 +1227,10 @@
+ }
+ #include <zephyr/syscalls/k_meldrt_publish_mrsh.c>
+ #endif
++#endif
++
++#ifdef CONFIG_MELDRT_JOINT_SCHED
++#include "meldrt_joint.inc"
+ #endif
+ 
+ #ifdef CONFIG_SCHED_DEADLINE

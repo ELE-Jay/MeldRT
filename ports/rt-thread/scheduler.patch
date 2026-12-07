@@ -1,0 +1,186 @@
+diff --git a/src/scheduler_comm.c b/src/scheduler_comm.c
+index 5986f5a6..6c15391a 100644
+--- a/src/scheduler_comm.c
++++ b/src/scheduler_comm.c
+@@ -16,6 +16,9 @@
+ #include <rtdbg.h>
+ 
+ #include <rtthread.h>
++#ifdef RT_USING_MELDRT_SCHED
++#include "scheduler_rust.h"
++#endif
+ 
+ /**
+  * @brief Initialize thread scheduling context
+@@ -300,6 +303,10 @@ rt_err_t rt_sched_tick_increase(rt_tick_t tick)
+ 
+     rt_sched_lock(&slvl);
+ 
++#ifdef RT_USING_MELDRT_SCHED
++    RT_SCHED_PRIV(thread).remaining_tick =
++        rt_meldrt_sched_remaining(RT_SCHED_PRIV(thread).remaining_tick, tick);
++#else
+     if (RT_SCHED_PRIV(thread).remaining_tick > tick)
+     {
+         RT_SCHED_PRIV(thread).remaining_tick -= tick;
+@@ -308,6 +315,7 @@ rt_err_t rt_sched_tick_increase(rt_tick_t tick)
+     {
+         RT_SCHED_PRIV(thread).remaining_tick = 0;
+     }
++#endif
+ 
+     if (RT_SCHED_PRIV(thread).remaining_tick)
+     {
+diff --git a/src/scheduler_up.c b/src/scheduler_up.c
+index 8560166f..99d5f352 100644
+--- a/src/scheduler_up.c
++++ b/src/scheduler_up.c
+@@ -38,17 +38,22 @@
+ #define __RT_IPC_SOURCE__
+ #include <rtthread.h>
+ #include <rthw.h>
++#ifdef RT_USING_MELDRT_SCHED
++#include "scheduler_rust.h"
++#endif
+ 
+ #define DBG_TAG           "kernel.scheduler"
+ #define DBG_LVL           DBG_INFO
+ #include <rtdbg.h>
+ 
+ rt_list_t rt_thread_priority_table[RT_THREAD_PRIORITY_MAX];
++#ifndef RT_USING_MELDRT_SCHED
+ rt_uint32_t rt_thread_ready_priority_group;
+ #if RT_THREAD_PRIORITY_MAX > 32
+ /* Maximum priority level, 256 */
+ rt_uint8_t rt_thread_ready_table[32];
+ #endif /* RT_THREAD_PRIORITY_MAX > 32 */
++#endif /* RT_USING_MELDRT_SCHED */
+ 
+ static rt_atomic_t rt_scheduler_lock_nest;
+ rt_uint8_t rt_current_priority;
+@@ -106,7 +111,13 @@ static struct rt_thread* _scheduler_get_highest_priority_thread(rt_ubase_t *high
+     struct rt_thread *highest_priority_thread;
+     rt_ubase_t highest_ready_priority;
+ 
+-#if RT_THREAD_PRIORITY_MAX > 32
++#ifdef RT_USING_MELDRT_SCHED
++    highest_ready_priority = rt_meldrt_sched_pick(0, 0, 0);
++    if (highest_ready_priority >= RT_THREAD_PRIORITY_MAX)
++    {
++        return RT_NULL;
++    }
++#elif RT_THREAD_PRIORITY_MAX > 32
+     rt_ubase_t number;
+ 
+     number = __rt_ffs(rt_thread_ready_priority_group) - 1;
+@@ -220,6 +231,9 @@ void rt_system_scheduler_init(void)
+         rt_list_init(&rt_thread_priority_table[offset]);
+     }
+ 
++#ifdef RT_USING_MELDRT_SCHED
++    rt_meldrt_sched_init();
++#else
+     /* initialize ready priority group */
+     rt_thread_ready_priority_group = 0;
+ 
+@@ -227,6 +241,7 @@ void rt_system_scheduler_init(void)
+     /* initialize ready table */
+     rt_memset(rt_thread_ready_table, 0, sizeof(rt_thread_ready_table));
+ #endif /* RT_THREAD_PRIORITY_MAX > 32 */
++#endif /* RT_USING_MELDRT_SCHED */
+ }
+ 
+ /**
+@@ -248,6 +263,13 @@ void rt_system_scheduler_start(void)
+     rt_ubase_t highest_ready_priority;
+ 
+     to_thread = _scheduler_get_highest_priority_thread(&highest_ready_priority);
++#ifdef RT_USING_MELDRT_SCHED
++    RT_ASSERT(to_thread != RT_NULL);
++    if (to_thread == RT_NULL)
++    {
++        return;
++    }
++#endif
+ 
+     rt_cpu_self()->current_thread = to_thread;
+ 
+@@ -297,11 +319,31 @@ void rt_schedule(void)
+     {
+         rt_ubase_t highest_ready_priority;
+ 
++#ifdef RT_USING_MELDRT_SCHED
++        rt_uint32_t plan = RT_MELDRT_EMPTY;
++
++        if (curr_thread != RT_NULL)
++        {
++            rt_uint8_t stat = RT_SCHED_CTX(curr_thread).stat;
++            plan = rt_meldrt_sched_pick(RT_SCHED_PRIV(curr_thread).current_priority,
++                                      (stat & RT_THREAD_STAT_MASK) == RT_THREAD_RUNNING,
++                                      (stat & RT_THREAD_STAT_YIELD_MASK) != 0);
++        }
++
++        if (plan != RT_MELDRT_EMPTY)
++#else
+         if (rt_thread_ready_priority_group != 0)
++#endif
+         {
+             /* need_insert_from_thread: need to insert from_thread to ready queue */
+             int need_insert_from_thread = 0;
+ 
++#ifdef RT_USING_MELDRT_SCHED
++            highest_ready_priority = plan & RT_MELDRT_PRIORITY;
++            need_insert_from_thread = (plan & RT_MELDRT_REQUEUE) != 0;
++            to_thread = (plan & RT_MELDRT_KEEP) ? curr_thread :
++                RT_THREAD_LIST_NODE_ENTRY(rt_thread_priority_table[highest_ready_priority].next);
++#else
+             to_thread = _scheduler_get_highest_priority_thread(&highest_ready_priority);
+ 
+             if ((RT_SCHED_CTX(curr_thread).stat & RT_THREAD_STAT_MASK) == RT_THREAD_RUNNING)
+@@ -320,6 +362,7 @@ void rt_schedule(void)
+                     need_insert_from_thread = 1;
+                 }
+             }
++#endif /* RT_USING_MELDRT_SCHED */
+ 
+             if (to_thread != curr_thread)
+             {
+@@ -507,7 +550,12 @@ void rt_sched_insert_thread(struct rt_thread *thread)
+     /* READY thread, insert to ready queue */
+     RT_SCHED_CTX(thread).stat = RT_THREAD_READY | (RT_SCHED_CTX(thread).stat & ~RT_THREAD_STAT_MASK);
+     /* there is no time slices left(YIELD), inserting thread before ready list*/
+-    if((RT_SCHED_CTX(thread).stat & RT_THREAD_STAT_YIELD_MASK) != 0)
++#ifdef RT_USING_MELDRT_SCHED
++    if (rt_meldrt_sched_enqueue(RT_SCHED_PRIV(thread).current_priority,
++                              (RT_SCHED_CTX(thread).stat & RT_THREAD_STAT_YIELD_MASK) != 0))
++#else
++    if ((RT_SCHED_CTX(thread).stat & RT_THREAD_STAT_YIELD_MASK) != 0)
++#endif
+     {
+         rt_list_insert_before(&(rt_thread_priority_table[RT_SCHED_PRIV(thread).current_priority]),
+                               &RT_THREAD_LIST_NODE(thread));
+@@ -522,11 +570,13 @@ void rt_sched_insert_thread(struct rt_thread *thread)
+     LOG_D("insert thread[%.*s], the priority: %d",
+           RT_NAME_MAX, thread->parent.name, RT_SCHED_PRIV(rt_current_thread).current_priority);
+ 
++#ifndef RT_USING_MELDRT_SCHED
+     /* set priority mask */
+ #if RT_THREAD_PRIORITY_MAX > 32
+     rt_thread_ready_table[RT_SCHED_PRIV(thread).number] |= RT_SCHED_PRIV(thread).high_mask;
+ #endif /* RT_THREAD_PRIORITY_MAX > 32 */
+     rt_thread_ready_priority_group |= RT_SCHED_PRIV(thread).number_mask;
++#endif
+ 
+ __exit:
+     /* enable interrupt */
+@@ -557,7 +607,9 @@ void rt_sched_remove_thread(struct rt_thread *thread)
+     rt_list_remove(&RT_THREAD_LIST_NODE(thread));
+     if (rt_list_isempty(&(rt_thread_priority_table[RT_SCHED_PRIV(thread).current_priority])))
+     {
+-#if RT_THREAD_PRIORITY_MAX > 32
++#ifdef RT_USING_MELDRT_SCHED
++        rt_meldrt_sched_clear(RT_SCHED_PRIV(thread).current_priority);
++#elif RT_THREAD_PRIORITY_MAX > 32
+         rt_thread_ready_table[RT_SCHED_PRIV(thread).number] &= ~RT_SCHED_PRIV(thread).high_mask;
+         if (rt_thread_ready_table[RT_SCHED_PRIV(thread).number] == 0)
+         {

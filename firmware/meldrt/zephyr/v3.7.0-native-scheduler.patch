@@ -1,0 +1,160 @@
+--- a/kernel/CMakeLists.txt
++++ b/kernel/CMakeLists.txt
+@@ -130,6 +130,29 @@
+ 
+ add_library(kernel ${kernel_files})
+ 
++if(CONFIG_MELDRT_RUST_SCHEDULER)
++  find_program(MELDRT_RUSTC NAMES rustc REQUIRED)
++  if(CONFIG_SOC_SERIES_ESP32)
++    set(meldrt_target xtensa-esp32-none-elf)
++  elseif(CONFIG_FP_HARDABI)
++    set(meldrt_target thumbv7em-none-eabihf)
++  else()
++    set(meldrt_target thumbv7em-none-eabi)
++  endif()
++  set(meldrt_src ${CMAKE_CURRENT_SOURCE_DIR}/meldrt_sched.rs)
++  set(meldrt_obj ${CMAKE_CURRENT_BINARY_DIR}/meldrt_sched.o)
++  add_custom_command(
++    OUTPUT ${meldrt_obj}
++    COMMAND ${MELDRT_RUSTC} --target ${meldrt_target} --edition=2021
++            --crate-type=lib --emit=obj -C panic=abort -C opt-level=2
++            -o ${meldrt_obj} ${meldrt_src}
++    DEPENDS ${meldrt_src} ${MELDRT_RUSTC}
++    VERBATIM
++  )
++  set_source_files_properties(${meldrt_obj} PROPERTIES EXTERNAL_OBJECT TRUE)
++  target_sources(kernel PRIVATE ${meldrt_obj})
++endif()
++
+ # Kernel files has the macro __ZEPHYR_SUPERVISOR__ set so that it
+ # optimizes the code when userspace is enabled.
+ 
+--- a/kernel/Kconfig
++++ b/kernel/Kconfig
+@@ -109,6 +109,14 @@
+ 	  for cooperative threads, this tool probably shouldn't be used
+ 	  from application code.
+ 
++config MELDRT_RUST_SCHEDULER
++	bool "MeldRT Rust scheduling decisions"
++	depends on MULTITHREADING && (CPU_CORTEX_M4 || SOC_SERIES_ESP32)
++	depends on !SCHED_MULTIQ
++	help
++	  Use the Rust policy for native ready/wait queue ordering and the
++	  preemption gate. Preserve Zephyr's queue storage, locks and switching.
++
+ config SCHED_DEADLINE
+ 	bool "Earliest-deadline-first scheduling"
+ 	help
+--- a/kernel/include/kthread.h
++++ b/kernel/include/kthread.h
+@@ -187,6 +187,13 @@
+ }
+ 
+ 
++#ifdef CONFIG_MELDRT_RUST_SCHEDULER
++int32_t meldrt_zephyr_prio_cmp(int8_t first, int8_t second,
++			     uint32_t first_deadline, uint32_t second_deadline);
++bool meldrt_zephyr_should_preempt(bool current_preemptible, bool next_is_metairq,
++				bool next_has_nonatomic_timeout);
++#endif
++
+ static ALWAYS_INLINE bool should_preempt(struct k_thread *thread,
+ 					 int preempt_ok)
+ {
+@@ -209,6 +216,14 @@
+ 	 * context switching.  Platforms with atomic swap can never
+ 	 * hit this.
+ 	 */
++#ifdef CONFIG_MELDRT_RUST_SCHEDULER
++	bool next_has_nonatomic_timeout = IS_ENABLED(CONFIG_SWAP_NONATOMIC) &&
++		z_is_thread_timeout_active(thread);
++
++	return meldrt_zephyr_should_preempt(thread_is_preemptible(_current),
++					   thread != NULL && thread_is_metairq(thread),
++					   next_has_nonatomic_timeout);
++#else
+ 	if (IS_ENABLED(CONFIG_SWAP_NONATOMIC)
+ 	    && z_is_thread_timeout_active(thread)) {
+ 		return true;
+@@ -222,6 +237,7 @@
+ 	}
+ 
+ 	return false;
++#endif
+ }
+ 
+ 
+--- /dev/null
++++ b/kernel/meldrt_sched.rs
+@@ -0,0 +1,44 @@
++#![no_std]
++#![deny(unsafe_code)]
++
++mod policy {
++    #![forbid(unsafe_code)]
++
++    pub fn compare(first: i8, second: i8, first_deadline: u32, second_deadline: u32) -> i32 {
++        let priority_order = i32::from(second) - i32::from(first);
++        if priority_order != 0 {
++            return priority_order;
++        }
++        // The native API requires active deadlines to span less than half the cycle counter.
++        second_deadline.wrapping_sub(first_deadline) as i32
++    }
++
++    pub fn preempt(
++        current_preemptible: bool,
++        next_is_metairq: bool,
++        next_has_nonatomic_timeout: bool,
++    ) -> bool {
++        current_preemptible || next_is_metairq || next_has_nonatomic_timeout
++    }
++}
++
++#[allow(unsafe_code)] // Exported to the native kernel under this unique symbol.
++#[unsafe(no_mangle)]
++pub extern "C" fn meldrt_zephyr_prio_cmp(
++    first: i8,
++    second: i8,
++    first_deadline: u32,
++    second_deadline: u32,
++) -> i32 {
++    policy::compare(first, second, first_deadline, second_deadline)
++}
++
++#[allow(unsafe_code)] // Exported to the native kernel under this unique symbol.
++#[unsafe(no_mangle)]
++pub extern "C" fn meldrt_zephyr_should_preempt(
++    current_preemptible: bool,
++    next_is_metairq: bool,
++    next_has_nonatomic_timeout: bool,
++) -> bool {
++    policy::preempt(current_preemptible, next_is_metairq, next_has_nonatomic_timeout)
++}
+--- a/kernel/sched.c
++++ b/kernel/sched.c
+@@ -56,6 +56,14 @@
+ int32_t z_sched_prio_cmp(struct k_thread *thread_1,
+ 	struct k_thread *thread_2)
+ {
++#ifdef CONFIG_MELDRT_RUST_SCHEDULER
++#ifdef CONFIG_SCHED_DEADLINE
++	return meldrt_zephyr_prio_cmp(thread_1->base.prio, thread_2->base.prio,
++				     thread_1->base.prio_deadline, thread_2->base.prio_deadline);
++#else
++	return meldrt_zephyr_prio_cmp(thread_1->base.prio, thread_2->base.prio, 0, 0);
++#endif
++#else
+ 	/* `prio` is <32b, so the below cannot overflow. */
+ 	int32_t b1 = thread_1->base.prio;
+ 	int32_t b2 = thread_2->base.prio;
+@@ -85,6 +93,7 @@
+ 	}
+ #endif /* CONFIG_SCHED_DEADLINE */
+ 	return 0;
++#endif
+ }
+ 
+ static ALWAYS_INLINE void *thread_runq(struct k_thread *thread)

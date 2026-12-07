@@ -1,0 +1,16 @@
+[package]
+name = "meldrt-esp32"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88"
+publish = false
+
+[dependencies]
+esp-hal = { version = "=0.23.1", features = ["esp32"] }
+meldrt = { path = "..", features = ["task-notify"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"

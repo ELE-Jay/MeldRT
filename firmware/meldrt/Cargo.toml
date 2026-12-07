@@ -1,0 +1,15 @@
+[package]
+name = "meldrt"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[features]
+cortex-m4 = []
+task-notify = []
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"

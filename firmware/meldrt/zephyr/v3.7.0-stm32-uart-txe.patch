@@ -1,0 +1,41 @@
+--- a/drivers/serial/uart_stm32.c
++++ b/drivers/serial/uart_stm32.c
+@@ -981,6 +981,7 @@
+ 	key = irq_lock();
+ #endif
+ 
++	LL_USART_DisableIT_TXE(config->usart);
+ 	LL_USART_DisableIT_TC(config->usart);
+ 
+ #ifdef CONFIG_PM
+@@ -992,14 +993,29 @@
+ #endif
+ }
+ 
++/* The framed sender drains the shift register before changing streams. */
++void meldrt_uart_stm32_tx_mode(const struct device *dev, bool drain);
++void meldrt_uart_stm32_tx_mode(const struct device *dev, bool drain)
++{
++	const struct uart_stm32_config *config = dev->config;
++
++	if (drain) {
++		LL_USART_DisableIT_TXE(config->usart);
++		LL_USART_EnableIT_TC(config->usart);
++	} else {
++		LL_USART_DisableIT_TC(config->usart);
++		LL_USART_EnableIT_TXE(config->usart);
++	}
++}
++
+ static int uart_stm32_irq_tx_ready(const struct device *dev)
+ {
+ 	const struct uart_stm32_config *config = dev->config;
+ 
+ 	return LL_USART_IsActiveFlag_TXE(config->usart) &&
+-		LL_USART_IsEnabledIT_TC(config->usart);
++		(LL_USART_IsEnabledIT_TC(config->usart) || LL_USART_IsEnabledIT_TXE(config->usart));
+ }
+ 
+ static int uart_stm32_irq_tx_complete(const struct device *dev)
+ {
+ 	const struct uart_stm32_config *config = dev->config;

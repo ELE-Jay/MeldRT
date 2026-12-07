@@ -1,0 +1,212 @@
+--- /dev/null
++++ b/include/zephyr/meldrt.h
+@@ -0,0 +1,27 @@
++#ifndef ZEPHYR_INCLUDE_MELDRT_H_
++#define ZEPHYR_INCLUDE_MELDRT_H_
++
++#include <zephyr/kernel.h>
++
++enum {
++	MELDRT_REPORT_PRIORITY = 3,
++	MELDRT_PEER_PRIORITY = 4,
++	MELDRT_DEFERRED_PRIORITY = 5,
++};
++
++struct meldrt_window {
++	uint32_t job, start_cycles;
++	uint32_t report_due_us, peer_release_us, peer_due_us;
++	uint32_t short_us, long_us, peer_us;
++};
++
++/* Privileged registration. The priorities above are reserved for the two workers. */
++int meldrt_prepare_window(k_tid_t owner, k_tid_t peer, const struct meldrt_window *plan);
++
++/* Report the actual branch for the current job. Returns 1 if the peer was
++ * selected, 0 if the report keeps its priority, or a negative errno.
++ */
++__syscall int k_meldrt_publish(uint32_t job, uint32_t branch);
++
++#include <zephyr/syscalls/meldrt.h>
++#endif
+--- a/kernel/CMakeLists.txt
++++ b/kernel/CMakeLists.txt
+@@ -8,6 +8,11 @@
+   ${ZEPHYR_BASE}/include/zephyr/kernel.h
+   ${ZEPHYR_BASE}/include/zephyr/sys/kobject.h
+   ${ZEPHYR_BASE}/include/zephyr/sys/time_units.h
++)
++
++zephyr_syscall_header_ifdef(
++  CONFIG_MELDRT_RUNTIME_STAGE
++  ${ZEPHYR_BASE}/include/zephyr/meldrt.h
+ )
+ 
+ if(NOT CONFIG_ERRNO_IN_TLS AND NOT CONFIG_LIBC_ERRNO)
+--- a/kernel/Kconfig
++++ b/kernel/Kconfig
+@@ -117,6 +117,13 @@
+ 	  Use the Rust policy for native ready/wait queue ordering and the
+ 	  preemption gate. Preserve Zephyr's queue storage, locks and switching.
+ 
++config MELDRT_RUNTIME_STAGE
++	bool "Allow a registered inference thread to publish its run-time branch"
++	depends on MELDRT_RUST_SCHEDULER && !SMP && NUM_PREEMPT_PRIORITIES > 5
++	help
++	  Allow a single admitted inference pair per device to publish one
++	  stage transition per job. Preserve communication and interrupt priority.
++
+ config SCHED_DEADLINE
+ 	bool "Earliest-deadline-first scheduling"
+ 	help
+--- a/kernel/meldrt_sched.rs
++++ b/kernel/meldrt_sched.rs
+@@ -11,6 +11,15 @@
+         }
+         // The native API requires active deadlines to span less than half the cycle counter.
+         second_deadline.wrapping_sub(first_deadline) as i32
++    }
++
++    pub fn peer_first(now: u32, tail: u32, peer: u32, report_due: u32, peer_due: u32) -> bool {
++        let report_end = now.saturating_add(tail);
++        let peer_end = now.saturating_add(peer);
++        let both_end = report_end.saturating_add(peer);
++        let report_first_misses = u8::from(report_end > report_due) + u8::from(both_end > peer_due);
++        let peer_first_misses = u8::from(peer_end > peer_due) + u8::from(both_end > report_due);
++        peer_first_misses < report_first_misses
+     }
+ 
+     pub fn preempt(
+@@ -42,3 +51,32 @@
+ ) -> bool {
+     policy::preempt(current_preemptible, next_is_metairq, next_has_nonatomic_timeout)
+ }
++
++#[allow(unsafe_code)] // Exported to the native kernel under this unique symbol.
++#[unsafe(no_mangle)]
++pub extern "C" fn meldrt_zephyr_peer_first(
++    now: u32,
++    tail: u32,
++    peer: u32,
++    report_due: u32,
++    peer_due: u32,
++) -> bool {
++    policy::peer_first(now, tail, peer, report_due, peer_due)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::policy::peer_first;
++
++    #[test]
++    fn preserves_short_report_and_defers_long_report_when_peer_needs_cpu() {
++        assert!(!peer_first(100, 1, 100, 340, 240));
++        assert!(peer_first(100, 110, 100, 340, 240));
++    }
++
++    #[test]
++    fn preserves_report_on_tie_and_handles_exhausted_budget() {
++        assert!(!peer_first(100, 40, 100, 150, 260));
++        assert!(!peer_first(u32::MAX - 2, 110, 100, 340, 240));
++    }
++}
+--- a/kernel/sched.c
++++ b/kernel/sched.c
+@@ -4,6 +4,9 @@
+  * SPDX-License-Identifier: Apache-2.0
+  */
+ #include <zephyr/kernel.h>
++#ifdef CONFIG_MELDRT_RUNTIME_STAGE
++#include <zephyr/meldrt.h>
++#endif
+ #include <ksched.h>
+ #include <zephyr/spinlock.h>
+ #include <wait_q.h>
+@@ -1073,6 +1076,88 @@
+ #include <zephyr/syscalls/k_thread_priority_set_mrsh.c>
+ #endif /* CONFIG_USERSPACE */
+ 
++#ifdef CONFIG_MELDRT_RUNTIME_STAGE
++/* Protected by _sched_spinlock. A trusted controller prepares one pair after
++ * both workers have completed the preceding job. The submission ABI carries
++ * only the caller's job number and branch outcome.
++ */
++static struct {
++	k_tid_t owner;
++	k_tid_t peer;
++	struct meldrt_window plan;
++	bool published;
++} meldrt_window;
++
++bool meldrt_zephyr_peer_first(uint32_t now, uint32_t tail, uint32_t peer,
++			    uint32_t report_deadline, uint32_t peer_deadline);
++
++int meldrt_prepare_window(k_tid_t owner, k_tid_t peer, const struct meldrt_window *plan)
++{
++	if (k_is_in_isr() || k_is_user_context()) {
++		return -EPERM;
++	}
++	if (owner == NULL || peer == NULL || owner == peer || plan == NULL ||
++	    plan->job == 0 || plan->report_due_us > 2000000 ||
++	    plan->peer_due_us > 2000000 || plan->peer_due_us <= plan->peer_release_us ||
++	    plan->short_us == 0 || plan->short_us >= plan->long_us ||
++	    plan->long_us > plan->report_due_us || plan->peer_us == 0 ||
++	    plan->peer_us > plan->peer_due_us - plan->peer_release_us) {
++		return -EINVAL;
++	}
++	k_spinlock_key_t key = k_spin_lock(&_sched_spinlock);
++	if (plan->job <= meldrt_window.plan.job ||
++	    owner->base.prio != MELDRT_REPORT_PRIORITY || peer->base.prio != MELDRT_PEER_PRIORITY) {
++		k_spin_unlock(&_sched_spinlock, key);
++		return -EINVAL;
++	}
++	meldrt_window.owner = owner;
++	meldrt_window.peer = peer;
++	meldrt_window.plan = *plan;
++	meldrt_window.published = false;
++	k_spin_unlock(&_sched_spinlock, key);
++	return 0;
++}
++
++int z_impl_k_meldrt_publish(uint32_t job, uint32_t branch)
++{
++	if (k_is_in_isr()) {
++		return -EPERM;
++	}
++	k_spinlock_key_t key = k_spin_lock(&_sched_spinlock);
++	if (meldrt_window.owner != _current) {
++		k_spin_unlock(&_sched_spinlock, key);
++		return -EPERM;
++	}
++	const struct meldrt_window *plan = &meldrt_window.plan;
++	if (job != plan->job || branch > 1) {
++		k_spin_unlock(&_sched_spinlock, key);
++		return -EINVAL;
++	}
++	if (meldrt_window.published) {
++		k_spin_unlock(&_sched_spinlock, key);
++		return -EALREADY;
++	}
++	meldrt_window.published = true;
++	uint32_t now = k_cyc_to_us_floor32(k_cycle_get_32() - plan->start_cycles);
++	bool defer = now >= plan->peer_release_us && z_is_thread_queued(meldrt_window.peer) &&
++		    meldrt_zephyr_peer_first(now, branch ? plan->long_us : plan->short_us,
++					    plan->peer_us, plan->report_due_us, plan->peer_due_us);
++	k_spin_unlock(&_sched_spinlock, key);
++	if (defer) {
++		z_impl_k_thread_priority_set(_current, MELDRT_DEFERRED_PRIORITY);
++	}
++	return defer;
++}
++
++#ifdef CONFIG_USERSPACE
++static inline int z_vrfy_k_meldrt_publish(uint32_t job, uint32_t branch)
++{
++	return z_impl_k_meldrt_publish(job, branch);
++}
++#include <zephyr/syscalls/k_meldrt_publish_mrsh.c>
++#endif
++#endif
++
+ #ifdef CONFIG_SCHED_DEADLINE
+ void z_impl_k_thread_deadline_set(k_tid_t tid, int deadline)
+ {

@@ -1,0 +1,180 @@
+--- a/kernel/sched.c
++++ b/kernel/sched.c
+@@ -748,49 +748,55 @@
+ /* Priority set utility that does no rescheduling, it just changes the
+  * run queue state, returning true if a reschedule is needed later.
+  */
+-bool z_thread_prio_set(struct k_thread *thread, int prio)
++static bool thread_prio_set_locked(struct k_thread *thread, int prio)
+ {
+ 	bool need_sched = 0;
+ 	int old_prio = thread->base.prio;
+ 
+-	K_SPINLOCK(&_sched_spinlock) {
+-		need_sched = z_is_thread_ready(thread);
+-
+-		if (need_sched) {
+-			if (!IS_ENABLED(CONFIG_SMP) || z_is_thread_queued(thread)) {
+-				dequeue_thread(thread);
+-				thread->base.prio = prio;
+-				queue_thread(thread);
+-
+-				if (old_prio > prio) {
+-					flag_ipi(ipi_mask_create(thread));
+-				}
+-			} else {
+-				/*
+-				 * This is a running thread on SMP. Update its
+-				 * priority, but do not requeue it. An IPI is
+-				 * needed if the priority is both being lowered
+-				 * and it is running on another CPU.
+-				 */
+-
+-				thread->base.prio = prio;
+-
+-				struct _cpu *cpu;
+-
+-				cpu = thread_active_elsewhere(thread);
+-				if ((cpu != NULL) && (old_prio < prio)) {
+-					flag_ipi(IPI_CPU_MASK(cpu->id));
+-				}
++	need_sched = z_is_thread_ready(thread);
++
++	if (need_sched) {
++		if (!IS_ENABLED(CONFIG_SMP) || z_is_thread_queued(thread)) {
++			dequeue_thread(thread);
++			thread->base.prio = prio;
++			queue_thread(thread);
++
++			if (old_prio > prio) {
++				flag_ipi(ipi_mask_create(thread));
+ 			}
+-
+-			update_cache(1);
+ 		} else {
++			/*
++			 * This is a running thread on SMP. Update its
++			 * priority, but do not requeue it. An IPI is
++			 * needed if the priority is both being lowered
++			 * and it is running on another CPU.
++			 */
++
+ 			thread->base.prio = prio;
+-		}
+-	}
+-
++
++			struct _cpu *cpu;
++
++			cpu = thread_active_elsewhere(thread);
++			if ((cpu != NULL) && (old_prio < prio)) {
++				flag_ipi(IPI_CPU_MASK(cpu->id));
++			}
++		}
++
++		update_cache(1);
++	} else {
++		thread->base.prio = prio;
++	}
++
++	return need_sched;
++}
++
++bool z_thread_prio_set(struct k_thread *thread, int prio)
++{
++	k_spinlock_key_t key = k_spin_lock(&_sched_spinlock);
++	bool need_sched = thread_prio_set_locked(thread, prio);
++
++	k_spin_unlock(&_sched_spinlock, key);
+ 	SYS_PORT_TRACING_OBJ_FUNC(k_thread, sched_priority_set, thread, prio);
+-
+ 	return need_sched;
+ }
+ 
+@@ -1061,17 +1067,27 @@
+ }
+ 
+ #ifdef CONFIG_USERSPACE
++#ifdef CONFIG_MELDRT_RUNTIME_STAGE
++static bool meldrt_user_priority_set(k_tid_t thread, int prio);
++#endif
++
+ static inline void z_vrfy_k_thread_priority_set(k_tid_t thread, int prio)
+ {
+ 	K_OOPS(K_SYSCALL_OBJ(thread, K_OBJ_THREAD));
+ 	K_OOPS(K_SYSCALL_VERIFY_MSG(_is_valid_prio(prio, NULL),
+ 				    "invalid thread priority %d", prio));
++#ifdef CONFIG_MELDRT_RUNTIME_STAGE
++	if (!meldrt_user_priority_set(thread, prio)) {
++		K_OOPS(K_SYSCALL_VERIFY_MSG(false, "priority change outside the permitted thread policy"));
++	}
++#else
+ #ifndef CONFIG_USERSPACE_THREAD_MAY_RAISE_PRIORITY
+ 	K_OOPS(K_SYSCALL_VERIFY_MSG((int8_t)prio >= thread->base.prio,
+ 				    "thread priority may only be downgraded (%d < %d)",
+ 				    prio, thread->base.prio));
+ #endif /* CONFIG_USERSPACE_THREAD_MAY_RAISE_PRIORITY */
+ 	z_impl_k_thread_priority_set(thread, prio);
++#endif
+ }
+ #include <zephyr/syscalls/k_thread_priority_set_mrsh.c>
+ #endif /* CONFIG_USERSPACE */
+@@ -1088,6 +1104,35 @@
+ 	bool published;
+ } meldrt_window;
+ 
++/* The queue change and scheduling decision share the caller's lock. */
++static void meldrt_apply_priority_locked(k_tid_t thread, int prio, k_spinlock_key_t key)
++{
++	bool need_sched = thread_prio_set_locked(thread, prio);
++
++	SYS_PORT_TRACING_OBJ_FUNC(k_thread, sched_priority_set, thread, prio);
++	if (need_sched && _current->base.sched_locked == 0U) {
++		z_reschedule(&_sched_spinlock, key);
++	} else {
++		k_spin_unlock(&_sched_spinlock, key);
++	}
++}
++
++#ifdef CONFIG_USERSPACE
++static bool meldrt_user_priority_set(k_tid_t thread, int prio)
++{
++	k_spinlock_key_t key = k_spin_lock(&_sched_spinlock);
++	bool managed = thread == meldrt_window.owner || thread == meldrt_window.peer;
++
++	if (managed || (!IS_ENABLED(CONFIG_USERSPACE_THREAD_MAY_RAISE_PRIORITY) &&
++			(int8_t)prio < thread->base.prio)) {
++		k_spin_unlock(&_sched_spinlock, key);
++		return false;
++	}
++	meldrt_apply_priority_locked(thread, prio, key);
++	return true;
++}
++#endif
++
+ bool meldrt_zephyr_peer_first(uint32_t now, uint32_t tail, uint32_t peer,
+ 			    uint32_t report_deadline, uint32_t peer_deadline);
+ 
+@@ -1137,14 +1182,19 @@
+ 		k_spin_unlock(&_sched_spinlock, key);
+ 		return -EALREADY;
+ 	}
++	uint32_t now = k_cyc_to_us_floor32(k_cycle_get_32() - plan->start_cycles);
++	if (now >= plan->report_due_us) {
++		k_spin_unlock(&_sched_spinlock, key);
++		return -ETIMEDOUT;
++	}
+ 	meldrt_window.published = true;
+-	uint32_t now = k_cyc_to_us_floor32(k_cycle_get_32() - plan->start_cycles);
+ 	bool defer = now >= plan->peer_release_us && z_is_thread_queued(meldrt_window.peer) &&
+ 		    meldrt_zephyr_peer_first(now, branch ? plan->long_us : plan->short_us,
+ 					    plan->peer_us, plan->report_due_us, plan->peer_due_us);
+-	k_spin_unlock(&_sched_spinlock, key);
+ 	if (defer) {
+-		z_impl_k_thread_priority_set(_current, MELDRT_DEFERRED_PRIORITY);
++		meldrt_apply_priority_locked(_current, MELDRT_DEFERRED_PRIORITY, key);
++	} else {
++		k_spin_unlock(&_sched_spinlock, key);
+ 	}
+ 	return defer;
+ }

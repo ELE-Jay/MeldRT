@@ -1,0 +1,47 @@
+--- a/drivers/serial/uart_esp32.c
++++ b/drivers/serial/uart_esp32.c
+@@ -413,6 +413,44 @@
+ 	return uart_hal_is_tx_idle(&data->hal);
+ }
+ 
++/* The caller runs in the UART callback, after filling the current frame. */
++bool meldrt_uart_tx_wait_irq(const struct device *dev);
++bool meldrt_uart_tx_wait_irq(const struct device *dev)
++{
++	struct uart_esp32_data *data = dev->data;
++
++	uart_hal_disable_intr_mask(&data->hal, UART_INTR_TX_DONE);
++	uart_hal_clr_intsts_mask(&data->hal, UART_INTR_TX_DONE);
++	uart_hal_ena_intr_mask(&data->hal, UART_INTR_TX_DONE);
++	if (!uart_hal_is_tx_idle(&data->hal)) {
++		return true;
++	}
++	uart_hal_disable_intr_mask(&data->hal, UART_INTR_TX_DONE);
++	uart_hal_clr_intsts_mask(&data->hal, UART_INTR_TX_DONE);
++	return false;
++}
++
++unsigned int meldrt_uart_tx_clear_idle_padding(const struct device *dev, unsigned int *before);
++unsigned int meldrt_uart_tx_clear_idle_padding(const struct device *dev, unsigned int *before)
++{
++	struct uart_esp32_data *data = dev->data;
++
++	/* TX_DONE must follow the final stop bit without additional idle bits. */
++	*before = data->hal.dev->idle_conf.tx_idle_num;
++	uart_hal_set_tx_idle_num(&data->hal, 0);
++	return data->hal.dev->idle_conf.tx_idle_num;
++}
++
++/* The driver cannot enqueue while the caller takes this snapshot. */
++uint32_t meldrt_uart_tx_pending(const struct device *dev);
++uint32_t meldrt_uart_tx_pending(const struct device *dev)
++{
++	struct uart_esp32_data *data = dev->data;
++	uint32_t queued = UART_LL_FIFO_DEF_LEN - uart_hal_get_txfifo_len(&data->hal);
++
++	return queued + !uart_hal_is_tx_idle(&data->hal);
++}
++
+ static int uart_esp32_irq_rx_ready(const struct device *dev)
+ {
+ 	struct uart_esp32_data *data = dev->data;
