@@ -25,4 +25,4 @@ See the [board build and experiment notes](benchmarks/record-wire/README.md) for
 
 ## Third-party material
 
-Zephyr and RT-Thread material retains its upstream notices and [Apache 2.0 license](third_party/Apache-2.0.txt). External runtimes, SDKs and toolchains are resolved from their own distributions. The original MeldRT implementation is maintained in this private research repository.
+Zephyr and RT-Thread material retains its upstream notices and [Apache 2.0 license](third_party/Apache-2.0.txt). External runtimes, SDKs and toolchains are resolved from their own distributions.
